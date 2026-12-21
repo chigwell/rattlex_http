@@ -1,0 +1,21 @@
+#![dialect(Rust)]
+use rattlex_http::{Config, Handler, Request, Response, serve};
+
+struct Demo;
+
+fn echo(_opcode: u8, payload: Vec<u8>) -> Vec<u8> { payload }
+
+impl Handler for Demo {
+    fn handle(&self, req: &Request) -> Response {
+        if req.target == "/ws" { return Response::websocket(echo); }
+        Response::new(200,b"Hello, Rattlex!\n".to_vec())
+    }
+}
+
+fn main() {
+    if let Some(addr) = std::env::args().nth(1) {
+        serve(Config::new(&addr),Demo).unwrap();
+    } else {
+        assert_eq!(Config::new("127.0.0.1:8000").max_connections,256);
+    }
+}

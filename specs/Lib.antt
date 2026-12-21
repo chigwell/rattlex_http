@@ -1,0 +1,6 @@
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool
+
+abbrev pub fits : ℕ → ℕ → ℕ → Bool
+fits used count limit = leb (used + count) limit

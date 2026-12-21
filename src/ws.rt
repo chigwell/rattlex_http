@@ -1,0 +1,301 @@
+//! RFC 6455 server protocol. The transport owns timeouts and connection
+//! lifetimes. The application sees only complete, validated messages.
+#![dialect(Rust)]
+
+use crate::Request;
+
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const MESSAGE_LIMIT: usize = 1024 * 1024;
+const WRITE_LIMIT: usize = 2 * MESSAGE_LIMIT;
+
+// RFC 6455 section 4.2.2. The challenge always consists of 24 ASCII
+// bytes and a 36-byte GUID, followed by SHA-1 padding for 480 bits.
+// This is an HTTP upgrade check only, never client authentication.
+fn challenge(key: &[u8]) -> String {
+    let mut input = [0u8; 128];
+    input[..24].copy_from_slice(key);
+    input[24..60].copy_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    input[60] = 128;
+    input[126] = 1;
+    input[127] = 224;
+    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for block in input.chunks_exact(64) {
+        let mut words = [0u32; 80];
+        for j in 0..16 {
+            let i = j * 4;
+            words[j] = u32::from_be_bytes([block[i], block[i+1], block[i+2], block[i+3]]);
+        }
+        for j in 16..80 {
+            words[j] = (words[j-3] ^ words[j-8] ^ words[j-14] ^ words[j-16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for j in 0..80 {
+            let (f, k) = if j < 20 {
+                ((b & c) | (!b & d), 0x5a827999)
+            } else if j < 40 {
+                (b ^ c ^ d, 0x6ed9eba1)
+            } else if j < 60 {
+                ((b & c) | (b & d) | (c & d), 0x8f1bbcdc)
+            } else {
+                (b ^ c ^ d, 0xca62c1d6)
+            };
+            let next = a.rotate_left(5).wrapping_add(f).wrapping_add(e)
+                .wrapping_add(k).wrapping_add(words[j]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+
+    // A SHA-1 digest of 20 bytes has one base64 padding character.
+    let mut bytes = [0u8; 21];
+    for j in 0..5 {
+        bytes[4*j..4*j+4].copy_from_slice(&h[j].to_be_bytes());
+    }
+    let mut out = String::new();
+    for part in bytes.chunks_exact(3) {
+        out.push(ALPHABET[(part[0] >> 2) as usize] as char);
+        out.push(ALPHABET[(((part[0] & 3) << 4) | (part[1] >> 4)) as usize] as char);
+        out.push(ALPHABET[(((part[1] & 15) << 2) | (part[2] >> 6)) as usize] as char);
+        if out.len() == 27 { out.push('='); }
+        else { out.push(ALPHABET[(part[2] & 63) as usize] as char); }
+    }
+    out
+}
+
+/// Validate a browser's HTTP/1.1 opening handshake and return the value
+/// for Sec-WebSocket-Accept. Check the route and Origin separately.
+pub fn handshake(req: &Request) -> Option<String> {
+    if req.method != "GET" || req.header("host").is_empty() { return None; }
+    let mut connection = false;
+    let mut upgrade = false;
+    let mut version = false;
+    let mut key = false;
+    for (name, value) in &req.headers {
+        if name == "connection" {
+            for raw in value.split(',') {
+                let token = raw.trim();
+                if token.eq_ignore_ascii_case("close") { return None; }
+                if token.eq_ignore_ascii_case("upgrade") { connection = true; }
+            }
+        } else if name == "upgrade" {
+            if upgrade || !value.eq_ignore_ascii_case("websocket") { return None; }
+            upgrade = true;
+        } else if name == "sec-websocket-version" {
+            if version || value != "13" { return None; }
+            version = true;
+        } else if name == "sec-websocket-key" {
+            if key { return None; }
+            key = true;
+        }
+    }
+    if !connection || !upgrade || !version || !key { return None; }
+
+    // A canonical encoding of exactly 16 bytes has 21 arbitrary base64
+    // digits, one digit with its four low bits zero, and two '=' bytes.
+    let nonce = req.header("sec-websocket-key").as_bytes();
+    if nonce.len() != 24 || !nonce.ends_with(b"==") || !b"AQgw".contains(&nonce[21]) {
+        return None;
+    }
+    for digit in &nonce[..21] {
+        if !ALPHABET.contains(digit) { return None; }
+    }
+    Some(challenge(nonce))
+}
+
+/// Per-connection state. The callback receives opcode 1 (UTF-8 text) or
+/// 2 (binary) and returns a reply of the same kind. Messages are capped
+/// at 1 MiB, including all fragments. Keep the callback nonblocking.
+pub struct Session {
+    handler: fn(u8, Vec<u8>) -> Vec<u8>,
+    kind: u8,
+    fragments: Vec<u8>,
+}
+
+// Server frames are always unmasked. All callers bound payload sizes.
+fn frame(out: &mut Vec<u8>, opcode: u8, payload: &[u8]) {
+    out.push(0x80 | opcode);
+    let n = payload.len();
+    if n <= 125 {
+        out.push(n as u8);
+    } else if n <= 65535 {
+        out.push(126);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(n as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+}
+
+fn fail(out: &mut Vec<u8>, code: u16) -> bool {
+    frame(out, 8, &code.to_be_bytes());
+    false
+}
+
+fn close(out: &mut Vec<u8>, data: &[u8]) -> bool {
+    if data.len() == 1 { return fail(out, 1002); }
+    if data.len() >= 2 {
+        let code = u16::from_be_bytes([data[0], data[1]]);
+        if !((1000 <= code && code <= 1014 && code != 1004 && code != 1005 && code != 1006)
+            || (3000 <= code && code <= 4999)) {
+            return fail(out, 1002);
+        }
+        if std::str::from_utf8(&data[2..]).is_err() { return fail(out, 1007); }
+    }
+    frame(out, 8, data);
+    false
+}
+
+impl Session {
+    pub fn new(handler: fn(u8, Vec<u8>) -> Vec<u8>) -> Self {
+        Self { handler, kind: 0, fragments: Vec::new() }
+    }
+
+    fn message(&self, out: &mut Vec<u8>, kind: u8, bytes: Vec<u8>) -> bool {
+        if kind == 1 && std::str::from_utf8(&bytes).is_err() { return fail(out, 1007); }
+        let reply = (self.handler)(kind, bytes);
+        if reply.len() > MESSAGE_LIMIT || out.len() + reply.len() + 10 > WRITE_LIMIT {
+            return fail(out, 1009);
+        }
+        if kind == 1 && std::str::from_utf8(&reply).is_err() { return fail(out, 1011); }
+        frame(out, kind, &reply);
+        true
+    }
+
+    fn dispatch(&mut self, out: &mut Vec<u8>, op: u8, fin: bool, bytes: Vec<u8>) -> bool {
+        if op == 8 { return close(out, &bytes); }
+        if op == 9 {
+            frame(out, 10, &bytes);
+            return true;
+        }
+        if op == 10 { return true; }
+
+        if op != 0 && fin { return self.message(out, op, bytes); }
+        if op != 0 { self.kind = op; }
+        self.fragments.extend_from_slice(&bytes);
+        if !fin { return true; }
+
+        let kind = self.kind;
+        self.kind = 0;
+        let data = std::mem::take(&mut self.fragments);
+        self.message(out, kind, data)
+    }
+
+    /// Consume complete masked frames, leaving an incomplete suffix in
+    /// input. False means flush output and close without processing more.
+    pub fn process(&mut self, input: &mut Vec<u8>, output: &mut Vec<u8>) -> bool {
+        let mut pos = 0;
+        while input.len() - pos >= 2 {
+            if output.len() > WRITE_LIMIT - 128 { return fail(output, 1009); }
+            let flags = input[pos];
+            let fin = flags & 128 != 0;
+            let op = flags & 15;
+            let prefix = input[pos+1];
+            let size = prefix & 127;
+            if flags & 112 != 0 || prefix & 128 == 0 {
+                return fail(output, 1002);
+            }
+            if op >= 8 {
+                if op > 10 || !fin || size > 125 { return fail(output, 1002); }
+            } else if op > 2 || (op == 0) != (self.kind != 0) {
+                return fail(output, 1002);
+            }
+
+            let mut offset = pos + 2;
+            let mut n = size as usize;
+            if size == 126 {
+                if input.len() - offset < 2 { break; }
+                n = u16::from_be_bytes([input[offset], input[offset+1]]) as usize;
+                if n < 126 { return fail(output, 1002); }
+                offset += 2;
+            } else if size == 127 {
+                if input.len() - offset < 8 { break; }
+                if input[offset] & 128 != 0 { return fail(output, 1002); }
+                let mut len = 0u64;
+                for &digit in &input[offset..offset+8] {
+                    len = (len << 8) | digit as u64;
+                }
+                if len < 65536 { return fail(output, 1002); }
+                if len > MESSAGE_LIMIT as u64 { return fail(output, 1009); }
+                n = len as usize;
+                offset += 8;
+            }
+            if op < 8 && n > MESSAGE_LIMIT - self.fragments.len() {
+                return fail(output, 1009);
+            }
+            if input.len() - offset < 4 + n { break; }
+
+            let mut data = Vec::with_capacity(n);
+            for j in 0..n {
+                data.push(input[offset+4+j] ^ input[offset+(j & 3)]);
+            }
+            pos = offset + 4 + n;
+            if !self.dispatch(output, op, fin, data) { return false; }
+        }
+        if pos != 0 {
+            input.copy_within(pos.., 0);
+            input.truncate(input.len() - pos);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+fn echo(_kind: u8, data: Vec<u8>) -> Vec<u8> { data }
+
+#[test]
+fn standard_upgrade_and_duplicate_key() {
+    let mut req = Request {
+        method: "GET".to_string(),
+        target: "/chat".to_string(),
+        headers: Vec::new(),
+    };
+    for (k, v) in [
+        ("host", "server.example.com"),
+        ("upgrade", "WebSocket"),
+        ("connection", "keep-alive, Upgrade"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("sec-websocket-version", "13"),
+    ] {
+        req.headers.push((k.to_string(), v.to_string()));
+    }
+    assert!(handshake(&req).unwrap() == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    req.headers.push(("sec-websocket-key".to_string(), "dGhlIHNhbXBsZSBub25jZQ==".to_string()));
+    assert!(handshake(&req).is_none());
+}
+
+#[test]
+fn split_text_and_interleaved_ping() {
+    let mut session = Session::new(echo);
+    let mut input = Vec::new();
+    let mut out = Vec::new();
+    // Split a single UTF-8 character across two frames. Fragmented text
+    // becomes valid only after assembling the last continuation.
+    for b in [1u8,129,1,0,0,0,194, 137,129,1,0,0,0,41, 128,129,1,0,0,0,168] {
+        input.push(b);
+        assert!(session.process(&mut input, &mut out));
+    }
+    assert!(input.is_empty());
+    assert!(out == vec![138u8,1,40,129,2,195,169]);
+}
+
+#[test]
+fn reject_unmasked_and_oversize_frames_before_reading_payload() {
+    let mut session = Session::new(echo);
+    let mut out = Vec::new();
+    let mut input = vec![129u8,0];
+    assert!(!session.process(&mut input, &mut out));
+    assert!(out == vec![136u8,2,3,234]);
+    out.clear();
+    input = vec![130u8,255,0,0,0,0,0,16,0,1];
+    assert!(!session.process(&mut input, &mut out));
+    assert!(out == vec![136u8,2,3,241]);
+}

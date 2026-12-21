@@ -1,0 +1,24 @@
+#![dialect(Rattlex)]
+use std::os::linux;
+
+#[unconfined]
+pub fn register(ep: u32, fd: u32, data: &[u8;12]) -> isize {
+    linux::epoll_ctl_add(ep, 1, fd, Some(data))
+}
+#[unconfined]
+pub fn modify(ep: u32, fd: u32, data: &[u8;12]) -> isize {
+    linux::epoll_ctl_mod(ep, 3, fd, Some(data))
+}
+#[unconfined]
+pub fn wait(ep: u32, events: &mut [u8; 768], timeout: u32) -> isize {
+    linux::epoll_wait(ep, events, 64, timeout)
+}
+
+/// A checked HTTP line budget, including the CRLF separator.
+#[total]
+pub fn fits(used: usize, count: usize, limit: usize) -> bool
+    ensures { result ≡ specs.fits used count limit }
+{
+    if used > limit { return false; }
+    count <= limit - used
+}

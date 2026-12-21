@@ -1,0 +1,8 @@
+[package]
+name = "rattlex_http"
+version = "0.1.0"
+
+[toolchain]
+path = "../rattlex/rattlex"
+
+[dependencies]

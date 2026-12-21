@@ -1,0 +1,13 @@
+#[test]
+fn defaults() {
+    assert_eq!(super::Config::new("localhost:8080").timeout_secs, 30);
+}
+
+#[test]
+fn framing() {
+    let raw = b"GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    assert!(super::wire::parse(raw,raw.len()).is_ok());
+    assert!(super::wire::parse(raw,raw.len()-1).is_err());
+    assert!(super::wire::parse(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",100).is_err());
+    assert!(super::wire::parse(b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 7\r\n\r\n",100).is_err());
+}

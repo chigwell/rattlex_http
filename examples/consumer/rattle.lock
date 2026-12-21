@@ -1,0 +1,24 @@
+{
+  "dependencies": [
+    "rattlex_http"
+  ],
+  "format": 1,
+  "package": {
+    "name": "consumer",
+    "version": "0.1.0"
+  },
+  "packages": {
+    "rattlex_http": {
+      "dependencies": [],
+      "module_sha256": "89a516ba4d3be562d6b086674e1a3f8a42019425bfbe0d836e5fc93439df3b82",
+      "source": {
+        "path": "../.."
+      },
+      "version": "0.1.0"
+    }
+  },
+  "toolchain": {
+    "module_sha256": "9f6daf04828909cbfa92815ed3787944604382480e59d50e161c7e75eacabbf1",
+    "path": "../../../rattlex/rattlex"
+  }
+}

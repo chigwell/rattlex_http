@@ -1,0 +1,13 @@
+load("@rattlex//bazel:rules.bzl", "rattlex_library", "rattlex_test")
+
+rattlex_library(
+    name = "rattlex_http",
+    visibility = ["//visibility:public"],
+    deps = ["@rattlex//library/std"],
+)
+
+rattlex_test(
+    name = "rattlex_http_test",
+    crate = ":rattlex_http",
+    size = "small",
+)

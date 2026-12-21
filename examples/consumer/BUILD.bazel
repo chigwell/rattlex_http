@@ -1,0 +1,9 @@
+load("@rattlex//bazel:rules.bzl", "rattlex_binary")
+
+rattlex_binary(
+    name = "consumer",
+    deps = [
+        "@rattlex//library/std",
+        "@rattlex_http//:rattlex_http",
+    ],
+)

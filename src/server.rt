@@ -1,0 +1,214 @@
+use super::{events, wire, ws, proxy, Config, Handler, Request, Response};
+use std::collections::HashMap;
+use std::io::{Read, Write, ErrorKind};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+struct Reply {
+    id: u64,
+    bytes: Vec<u8>,
+    close: bool,
+    session: Option<ws::Session>,
+    peer: Option<TcpStream>,
+}
+
+fn handle(id: u64, req: &Request, mut res: Response, log: bool) -> Reply {
+    let mut reply = Reply { id, bytes: Vec::new(), close: wire::has(req.header("connection"),"close"),
+                           session: None, peer: None };
+    if res.status == 101 {
+        if let Some(key) = ws::handshake(req) {
+            reply.bytes = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", key).into_bytes();
+            if let Some(url) = &res.proxy {
+                if let Some((peer,rest)) = proxy::connect(url, req, &key) {
+                    reply.peer = Some(peer);
+                    reply.bytes.extend_from_slice(&rest);
+                } else { res = wire::error(502); }
+            } else if let Some(callback) = res.websocket {
+                reply.session = Some(ws::Session::new(callback));
+            } else { res = wire::error(500); }
+        } else { res = wire::error(400); }
+        reply.close = res.status != 101;
+    }
+    if log { eprintln!("{} {} {}", req.method, req.target.split('?').next().unwrap_or("/"), res.status); }
+    if res.status != 101 { reply.bytes = wire::encode(&res,req.method=="HEAD",reply.close); }
+    reply
+}
+
+struct Client {
+    socket: TcpStream,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    sent: usize,
+    close: bool,
+    busy: bool,
+    last: Instant,
+    session: Option<ws::Session>,
+    peer: Option<TcpStream>,
+}
+
+// Level-triggered events, unique connection IDs prevent late replies and fd reuse
+// from delivering one client's data to another.
+fn watch(ep: u32, fd: i32, id: u64, read: bool, write: bool, add: bool) -> bool {
+    let mut data = [0u8;12];
+    data[0] = (read as u8) | ((write as u8) << 2);
+    data[4..].copy_from_slice(&id.to_le_bytes());
+    if add { events::register(ep,fd as u32,&data) == 0 }
+    else { events::modify(ep,fd as u32,&data) == 0 }
+}
+
+fn read_chunk(s: &mut TcpStream, buffer: &mut Vec<u8>) -> bool {
+    let mut data = [0u8; 16384];
+    match s.read(&mut data) {
+        Ok(0) => false,
+        Ok(n) => {buffer.extend_from_slice(&data[..n]); true}
+        Err(e) => e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted,
+    }
+}
+
+fn write_chunk(s: &mut TcpStream, buffer: &mut Vec<u8>, sent: &mut usize) -> bool {
+    if buffer.is_empty() { return true; }
+    match s.write(&buffer[*sent..]) {
+        Ok(0) => false,
+        Ok(n) => {
+            *sent += n;
+            if *sent == buffer.len() { *buffer = Vec::new(); *sent = 0; }
+            true
+        }
+        Err(e) => e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted,
+    }
+}
+type Job = (u64, Request);
+impl Client {
+    fn fail(&mut self, status: u16) {
+        self.close = true;
+        self.output = wire::encode(&wire::error(status),false,true);
+    }
+    fn advance(&mut self, id: u64, ep: u32, limit: usize, jobs: &mpsc::SyncSender<Job>) -> bool {
+        if self.output.is_empty() && self.close { return false; }
+        if let Some(peer) = &self.peer {
+            if !watch(ep,peer.as_raw_fd(),id+1,self.output.is_empty(),!self.input.is_empty(),false) { return false; }
+        } else if let Some(session) = &mut self.session {
+            if !self.close && !session.process(&mut self.input,&mut self.output) { self.close = true; }
+        } else if !self.busy && self.output.is_empty() {
+            if let Some(end) = self.input.windows(4).position(|w| w==b"\r\n\r\n") {
+                let parsed = wire::parse(&self.input[..end+4],limit);
+                self.input.drain(..end+4);
+                match parsed {
+                    Err(code) => self.fail(code),
+                    Ok(req) => {
+                        if jobs.try_send((id,req)).is_ok() { self.busy = true; }
+                        else { self.fail(503); }
+                    }
+                }
+            } else if self.input.len() >= limit { self.fail(431); }
+        }
+        if self.output.is_empty() && self.close { return false; }
+        let can_read = !self.close && !self.busy &&
+            if self.peer.is_some() { self.input.is_empty() } else { self.output.is_empty() };
+        watch(ep,self.socket.as_raw_fd(),id,can_read,!self.output.is_empty(),false)
+    }
+    fn io(&mut self, upstream: bool, flags: u8) -> bool {
+        self.last = Instant::now();
+        if flags & 8 != 0 || flags & 21 == 16 { return false; }
+        if upstream {
+            if let Some(peer) = &mut self.peer {
+                if flags & 4 != 0 {
+                    let mut n = 0usize;
+                    if !write_chunk(peer,&mut self.input,&mut n) { return false; }
+                    if n > 0 { self.input.drain(..n); }
+                }
+                if flags & 1 != 0 && !read_chunk(peer,&mut self.output) { self.close = true; }
+            }
+        } else {
+            if flags & 4 != 0 && !write_chunk(&mut self.socket,&mut self.output,&mut self.sent) { return false; }
+            if flags & 1 != 0 && !read_chunk(&mut self.socket,&mut self.input) { return false; }
+        }
+        true
+    }
+}
+
+pub fn serve<H: Handler + Send + Sync + 'static>(config: Config, handler: H) -> Result<(),String> {
+    let listener = TcpListener::bind(config.addr.as_str()).map_err(|e|format!("bind: {:?}",e))?;
+    listener.set_nonblocking(true).map_err(|e|format!("nonblocking: {:?}",e))?;
+    let result = linux::epoll_create1(0);
+    if result < 0 { return Err("epoll_create1".to_string()); }
+    let ep = result as u32;
+    if !watch(ep,listener.as_raw_fd(),0,true,false,true) { return Err("epoll registration failed".to_string()); }
+    let shared = Arc::new(handler);
+    let (tx, rx) = mpsc::sync_channel::<Reply>(8);
+    let mut pool = Vec::new();
+    let log = config.access_log;
+    for _ in 0..4 {
+        let site = shared.clone();
+        let sender = tx.clone();
+        let (jobs, inbox) = mpsc::sync_channel::<Job>(8);
+        pool.push(jobs);
+        std::thread::spawn(move || {
+            while let Ok((id,req)) = inbox.recv() {
+                let res = site.handle(&req);
+                if sender.send(handle(id,&req,res,log)).is_err() { break; }
+            }
+        });
+    }
+    eprintln!("Listening on {}", config.addr);
+    let mut clients: HashMap<u64,Client> = HashMap::new();
+    let mut next = 2u64;
+    let mut buf = [0u8;768];
+    let mut tick = Instant::now();
+    loop {
+        while let Ok(reply) = rx.try_recv() {
+            let id = reply.id;
+            if let Some(c) = clients.get_mut(&id) {
+                c.busy = false;
+                c.last = Instant::now();
+                c.close = reply.close;
+                c.session = reply.session;
+                c.peer = reply.peer;
+                c.output = reply.bytes;
+                if let Some(p) = &c.peer {
+                    if !watch(ep,p.as_raw_fd(),id+1,false,false,true) {
+                        clients.remove(&id);
+                        continue;
+                    }
+                }
+                if !c.advance(id,ep,config.max_header_bytes,&pool[(id/2%4) as usize]) { clients.remove(&id); }
+            }
+        }
+        if tick.elapsed().as_secs() >= 1 {
+            clients.retain(|_,c| c.last.elapsed().as_secs() < config.timeout_secs);
+            tick = Instant::now();
+        }
+        let n = events::wait(ep,&mut buf,if clients.is_empty() { 500 } else { 2 });
+        if n == -4 { continue; }
+        if n < 0 { return Err(format!("epoll_wait failed: {}",n)); }
+        for i in 0..n as usize {
+            let mut token = [0u8;8];
+            token.copy_from_slice(&buf[i*12+4..i*12+12]);
+            let key = u64::from_le_bytes(token);
+            if key == 0 {
+                for _ in 0..32 {
+                    if let Ok((socket,_)) = listener.accept() {
+                        if clients.len() >= config.max_connections || socket.set_nonblocking(true).is_err() { continue; }
+                        let id = next;
+                        next += 2;
+                        if watch(ep,socket.as_raw_fd(),id,true,false,true) {
+                            clients.insert(id,Client { socket, input:Vec::new(), output:Vec::new(), sent:0, close:false,
+                                busy:false, last:Instant::now(), session:None, peer:None });
+                        }
+                    } else { break; }
+                }
+            } else {
+                let id = key & !1u64;
+                if let Some(c) = clients.get_mut(&id) {
+                    if !c.io(key != id,buf[i*12]) ||
+                        !c.advance(id,ep,config.max_header_bytes,&pool[(id/2%4) as usize]) {
+                        clients.remove(&id);
+                    }
+                }
+            }
+        }
+    }
+}

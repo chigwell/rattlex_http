@@ -1,0 +1,13 @@
+{
+  "dependencies": [],
+  "format": 1,
+  "package": {
+    "name": "rattlex_http",
+    "version": "0.1.0"
+  },
+  "packages": {},
+  "toolchain": {
+    "module_sha256": "9f6daf04828909cbfa92815ed3787944604382480e59d50e161c7e75eacabbf1",
+    "path": "../rattlex/rattlex"
+  }
+}

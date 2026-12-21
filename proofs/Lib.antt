@@ -1,0 +1,5 @@
+from RattlexGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+use Rattlex.rattlex_http.crate.needs as needs
+pub from Rattlex.core.specs.Lemmas.Auto use auto as default_tactic

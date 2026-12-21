@@ -1,0 +1,61 @@
+//! The worker performs a time-limited upstream upgrade. Only a validated
+//! connection enters the event loop, which then relays frames unchanged.
+use crate::{Request, wire};
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Instant, Duration};
+use std::io::{Read, Write};
+
+pub fn connect(url: &str, req: &Request, accept: &str) -> Option<(TcpStream, Vec<u8>)> {
+    let rest = url.strip_prefix("ws://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !path.bytes().all(|b| b.is_ascii_graphic()) { return None; }
+    let addr = authority.parse::<SocketAddr>().ok()?;
+    match addr {
+        SocketAddr::V4(v4) => {
+            if !v4.ip().is_loopback() && !v4.ip().is_private() { return None; }
+        }
+        _ => return None,
+    }
+    let timeout = Duration::from_secs(3);
+    let start = Instant::now();
+    let mut peer = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    peer.set_write_timeout(Some(timeout)).ok()?;
+    let mut text = format!("GET /{} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n", path, authority, req.header("sec-websocket-key"));
+    for (k,v) in &req.headers {
+        if k == "origin" || k == "authorization" || k == "cookie" {
+            text.push_str(&format!("{}: {}\r\n", k,v));
+        }
+    }
+    text.push_str("\r\n");
+    peer.write_all(text.as_bytes()).ok()?;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        if bytes.len() >= 16384 || start.elapsed() >= timeout { return None; }
+        peer.set_read_timeout(Some(timeout)).ok()?;
+        let n = peer.read(&mut buf).ok()?;
+        if n == 0 { return None; }
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header = std::str::from_utf8(&bytes[..i]).ok()?;
+            let mut lines = header.split("\r\n");
+            if !lines.next()?.starts_with("HTTP/1.1 101 ") { return None; }
+            let mut flags = 0u8;
+            for line in lines {
+                let (name,val) = line.split_once(':')?;
+                let bit = match name.to_ascii_lowercase().as_str() {
+                    "upgrade" if val.trim().eq_ignore_ascii_case("websocket") => 1,
+                    "connection" if wire::has(val,"upgrade") => 2,
+                    "sec-websocket-accept" if val.trim() == accept => 4,
+                    "upgrade" | "connection" | "sec-websocket-accept" | "sec-websocket-extensions" | "sec-websocket-protocol" | "content-length" | "transfer-encoding" => return None,
+                    _ => 0,
+                };
+                if flags & bit != 0 { return None; }
+                flags |= bit;
+            }
+            if flags != 7 { return None; }
+            peer.set_nonblocking(true).ok()?;
+            return Some((peer, bytes[i+4..].to_vec()));
+        }
+    }
+}

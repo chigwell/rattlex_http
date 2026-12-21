@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+mod events;
+
+pub struct Request {
+    pub method: String,
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> &str {
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case(name) { return v; }
+        }
+        ""
+    }
+}
+
+pub struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+    headers: Vec<(String, String)>,
+    proxy: Option<String>,
+    websocket: Option<fn(u8, Vec<u8>) -> Vec<u8>>,
+}
+impl Response {
+    pub fn new(status: u16, body: Vec<u8>) -> Response {
+        Response { status, body, headers: Vec::new(), proxy: None, websocket: None }
+    }
+    pub fn header(&mut self, name: &str, value: &str) {
+        self.headers.push((name.to_string(), value.to_string()));
+    }
+    pub fn proxy(url: &str) -> Response {
+        let mut res = Response::new(101, Vec::new());
+        res.proxy = Some(url.to_string());
+        res
+    }
+    pub fn websocket(f: fn(u8, Vec<u8>) -> Vec<u8>) -> Response {
+        let mut res = Response::new(101, Vec::new());
+        res.websocket = Some(f);
+        res
+    }
+}
+
+pub trait Handler {
+    fn handle(&self, request: &Request) -> Response;
+}
+
+pub struct Config {
+    pub addr: String,
+    pub max_connections: usize,
+    pub max_header_bytes: usize,
+    pub timeout_secs: u64,
+    pub access_log: bool,
+}
+impl Config {
+    pub fn new(addr: &str) -> Self {
+        Self { addr: addr.to_string(), max_connections: 256, max_header_bytes: 16384,
+               timeout_secs: 30, access_log: true }
+    }
+}
+mod wire;
+pub mod ws;
+#[cfg(test)]
+mod tests;
+mod proxy;
+mod server;
+pub use server::serve;
